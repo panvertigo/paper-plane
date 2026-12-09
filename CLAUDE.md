@@ -16,7 +16,7 @@ Point glider. Lift is perpendicular to the AIR-relative velocity, so it does no 
 Room: 30,000 x 30,000, ceiling 14,600. Walls are wind that pushes you back, ceiling is thin air, floor is lethal. Wind: 3 updraft columns, a shear layer (6,200 to 7,600, air slides sideways above it), one whirl. 7 hand-placed rings; all 7 = room clear.
 
 ## Controls (phone)
-Swipe left/right banks. Finger held ABOVE where it landed pulls up, BELOW pushes down (16 px dead zone, full at 110 px). Double tap or the bar bottom left boosts (rocket, copied from the snail). Keys: A/D or arrows turn, W/S pitch, space/B boost, R reset.
+Swipe left/right banks. Finger held ABOVE where it landed pulls up, BELOW pushes down (16 px dead zone, full at 110 px). Double tap or the bar bottom left boosts (rocket, copied from the snail). PHONE ONLY (Jeffry 2026-12-09): no keyboard or desktop controls; desktop Chrome is just for headless checks.
 
 ## Open questions / next
 - Pitch-by-finger-offset is a guess; swipes drift vertically. Needs a phone test. Alternatives: pitch only while a second finger is down, or auto-pitch toward the next ring.

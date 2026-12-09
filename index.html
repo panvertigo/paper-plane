@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#b9aecb">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Paper Plane</title>
 <style>
@@ -230,7 +234,7 @@ spawn(); prev.set(pos.x, pos.y, pos.z); for (let i = 0; i < NS; i++) seedStreak(
 
 // input: swipe left / right banks; finger above where you touched pulls up, below dives; two quick taps or the bar boost
 const SENS = 0.011, PDEAD = 16, PRANGE = 110;
-let pid = null, lastX = 0, anchorY = 0, downT = 0, downX = 0, downY = 0, tapT = -1e9, touchPitch = 0, keyPitch = 0, keyDir = 0, started = 0;
+let pid = null, lastX = 0, anchorY = 0, downT = 0, downX = 0, downY = 0, tapT = -1e9, touchPitch = 0, started = 0;
 function startRun() { if (state === 'ready') { state = 'run'; runTicks = 0; acc = 0; } }
 function resetRun() { spawn(); prev.set(pos.x, pos.y, pos.z); runTicks = 0; state = 'ready'; camInit = false; for (let i = 0; i < NS; i++) seedStreak(i); for (const a of trails) for (let i = 0; i < TRAIL; i++) a.set([pos.x, pos.y, pos.z], i * 3); }
 cv.addEventListener('pointerdown', e => {
@@ -259,17 +263,7 @@ function lightRocket() { if (state !== 'run') return; if (rocket.cd > 0 || rocke
   for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(ev, e => { e.stopPropagation(); clearTimeout(lt); lt = setTimeout(() => bar.classList.remove('lit'), 150); });
   el.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
 }
-addEventListener('keydown', e => {
-  const k = e.key.toLowerCase();
-  if (k === 'arrowleft' || k === 'a') keyDir = -1; else if (k === 'arrowright' || k === 'd') keyDir = 1;
-  else if (k === 'arrowup' || k === 'w') keyPitch = 1; else if (k === 'arrowdown' || k === 's') keyPitch = -1;
-  else if (k === ' ' || k === 'b') { if (state === 'ready') startRun(); lightRocket(); e.preventDefault(); }
-  else if (k === 'r') resetRun();
-  else if (state === 'ready') startRun();
-  if ((state === 'done' || state === 'fail') && performance.now() - endT > 500 && ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'a', 'd', 'w', 's'].includes(k)) resetRun();
-});
-addEventListener('keyup', e => { const k = e.key.toLowerCase(); if (['arrowleft', 'a', 'arrowright', 'd'].includes(k)) keyDir = 0; if (['arrowup', 'w', 'arrowdown', 's'].includes(k)) keyPitch = 0; });
-function tickInput() { cmd.pitch = touchPitch || keyPitch; if (keyDir) cmd.turn += keyDir * 0.022; }
+function tickInput() { cmd.pitch = touchPitch; }
 
 function resize() { const w = innerWidth, h = innerHeight; renderer.setSize(w, h, false); cv.style.width = w + 'px'; cv.style.height = h + 'px'; cam.aspect = w / h; cam.updateProjectionMatrix(); }
 addEventListener('resize', resize); resize();

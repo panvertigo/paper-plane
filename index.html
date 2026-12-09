@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Paper Plane</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#cfd8ee;font-family:-apple-system,system-ui,sans-serif;color:#fff;touch-action:none;-webkit-user-select:none;user-select:none}
+canvas{display:block;width:100%;height:100%;outline:none}
+#hud{position:fixed;left:0;right:0;top:calc(env(safe-area-inset-top) + 8px);display:flex;justify-content:space-between;padding:0 14px;pointer-events:none;font-weight:600;text-shadow:0 1px 4px #0008}
+#hud b{font-size:26px;font-weight:700}
+#hud small{display:block;font-size:11px;font-weight:500;opacity:.85}
+#msg{position:fixed;left:0;right:0;top:34%;text-align:center;font-size:15px;font-weight:600;text-shadow:0 1px 6px #000a;pointer-events:none;padding:0 28px;line-height:1.45}
+#hint{background:#4a3f6b66;border-radius:8px;position:fixed;left:14px;right:14px;bottom:calc(env(safe-area-inset-bottom) + 96px);text-align:center;font-size:12px;font-weight:600;opacity:.8;text-shadow:0 1px 4px #000c;pointer-events:none;padding:6px 12px}
+#rkt{position:fixed;left:14px;bottom:calc(env(safe-area-inset-bottom) + 34px);width:92px;height:8px;border-radius:4px;background:#ffffff33;overflow:hidden;pointer-events:none;opacity:.9;transition:transform .4s}
+#rkt i{position:absolute;inset:0;background:#7be495;transform-origin:left}
+#rkt.lit{transform:scaleY(1.7);transition:transform .05s}
+#rktbtn{position:fixed;left:6px;bottom:calc(env(safe-area-inset-bottom) + 20px);width:116px;height:40px;padding:0;border:0;background:none;touch-action:none;-webkit-tap-highlight-color:transparent}
+#build{position:fixed;right:10px;bottom:6px;font-size:10px;opacity:.5;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="hud"><div><b id="spd">0</b><small>u/s</small></div><div style="text-align:center"><b id="rings">0/7</b><small id="timer">0.00</small></div><div style="text-align:right"><b id="alt">0</b><small>altitude</small></div></div>
+<div id="msg"></div>
+<div id="hint"></div>
+<div id="rkt"><i></i></div>
+<button id="rktbtn" aria-label="Boost"></button>
+<div id="build">v.0 prototype</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+class V { constructor() { this.x = this.y = this.z = 0; } set(a, b, c) { this.x = a; this.y = b; this.z = c; return this; } }
+// ==PHYSICS START== (shared verbatim with verifier/harness.js; needs a V class and finish / fail hooks)
+// Only + - * / and sqrt in here: no Math.sin / cos / pow / hypot, so replays stay bit-identical across engines (same rule as Paper Snail Surf).
+// Model: a point glider. Lift acts at right angles to the AIR-relative velocity, so it does no work against the air (the surf-ramp idea),
+// but wind makes the air itself move, so lift CAN add energy (dynamic soaring, slope lift, thermals).
+// Gravity and drag are the only energy sinks. Speed comes from altitude lost, exactly like surf.
+const P = {
+  g: 800,
+  vTrim: 1400,   // speed where trimmed lift exactly carries the weight
+  k0: 2e-5,      // parasitic drag: k0 * v^2 (u/s^2). Terminal dive = sqrt(g / k0), about 6300
+  ci: 150,       // induced drag: ci * lift^2 / v^2, so hard turns and hard pulls bleed speed
+  nMax: 6,       // structural limit in g
+  fMax: 2.5,     // most lift a full pull can ask for, as a multiple of trimmed lift (stall speed = vTrim / sqrt(fMax) = about 885)
+  fPush: 0.9,    // a full push takes this much lift away
+  ceilFrom: 10000, ceilTo: 14000, // thin air: lift fades from 100% to 30% across this band
+  floor: 40,
+  dt: 0.01,
+  rocketTicks: 300, rocketCD: 1500, rocketPeak: 1400,
+  ringBoost: 260
+};
+const ROOM = { hx: 15000, hz: 15000, ceil: 14600, margin: 3200, wallWind: 3200 };
+// The wind field. Built from smooth bumps, placed unevenly on purpose.
+const WIND = {
+  cols: [ // updraft columns { x, z, R, S (peak up speed), top }
+    { x: -6200, z: 3900, R: 2700, S: 950, top: 9000 },
+    { x: 7300, z: -4600, R: 1900, S: 1350, top: 11500 },
+    { x: 1400, z: 9300, R: 3500, S: 620, top: 7000 }
+  ],
+  shear: { y0: 6200, y1: 7600, wx: 1700, wz: -650 }, // above this band the whole air slides sideways: dive across it to borrow its speed
+  swirl: { x: -2800, z: -8200, R: 3600, T: 1900, up: 260 } // horizontal whirl, fastest at half radius
+};
+const RINGS = [ // x, y, z, heading toward (nx, nz), radius. Hand placed, uneven
+  [-2400, 8100, 6200, 0.35, -0.94, 480],
+  [-6100, 7400, 1500, 0.10, -0.99, 430],
+  [-7700, 5600, -3300, -0.55, -0.83, 460],
+  [-3100, 4300, -7600, 0.90, 0.43, 420],
+  [3600, 4900, -6000, 0.82, 0.57, 450],
+  [7600, 9400, -1900, -0.30, 0.95, 400],
+  [2100, 6900, 2200, -0.62, 0.78, 520]
+];
+const pos = new V(), vel = new V();
+const W = { x: 0, y: 0, z: 0 };
+const ATT = { tx: 0, ty: 0, tz: -1, ux: 0, uy: 1, uz: 0, sx: 1, sy: 0, sz: 0, bank: 0, load: 1, rel: 0 }; // attitude, for drawing and tests
+const cmd = { turn: 0, pitch: 0, boost: 0 }; // turn: radians asked this tick (+ right). pitch: -1 push .. +1 pull, held. boost: 1 = fire
+const rocket = { t: -1, cd: 0 };
+const ringHit = RINGS.map(() => false);
+let simTick = 0, turnDebt = 0, fx = 0, fz = -1, ringsHit = 0, lastLift = 0;
+function sm01(t) { t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+function windAt(x, y, z) {
+  let wx = 0, wy = 0, wz = 0;
+  for (const c of WIND.cols) {
+    const dx = x - c.x, dz = z - c.z, t = 1 - (dx * dx + dz * dz) / (c.R * c.R);
+    if (t > 0) { const top = y <= c.top ? 1 : y >= c.top + 1500 ? 0 : 1 - (y - c.top) / 1500; wy += c.S * t * t * top; }
+  }
+  const S = WIND.shear, s = sm01((y - S.y0) / (S.y1 - S.y0)); wx += S.wx * s; wz += S.wz * s;
+  const Q = WIND.swirl, qx = x - Q.x, qz = z - Q.z, q2 = qx * qx + qz * qz;
+  if (q2 < Q.R * Q.R && q2 > 1) { const r = Math.sqrt(q2), u = r / Q.R, f = 4 * u * (1 - u); wx += -qz / r * Q.T * f; wz += qx / r * Q.T * f; wy += Q.up * f; }
+  const m = ROOM.margin, ex = (x < 0 ? -x : x) - (ROOM.hx - m), ez = (z < 0 ? -z : z) - (ROOM.hz - m); // walls are wind: it pushes you back in
+  if (ex > 0) { const t = ex > m ? 1 : ex / m; wx -= (x < 0 ? -1 : 1) * ROOM.wallWind * t * t; }
+  if (ez > 0) { const t = ez > m ? 1 : ez / m; wz -= (z < 0 ? -1 : 1) * ROOM.wallWind * t * t; }
+  W.x = wx; W.y = wy; W.z = wz; return W;
+}
+function spawn() {
+  pos.set(0, 9500, 12500); vel.set(0, -150, -2200); fx = 0; fz = -1;
+  simTick = 0; turnDebt = 0; ringsHit = 0; for (let i = 0; i < ringHit.length; i++) ringHit[i] = false;
+  rocket.t = -1; rocket.cd = 0; cmd.turn = 0; cmd.boost = 0; cmd.pitch = 0;
+}
+function step() {
+  simTick++;
+  if (cmd.boost) { cmd.boost = 0; if (rocket.cd <= 0 && rocket.t < 0) { rocket.t = 0; rocket.cd = P.rocketCD; } }
+  if (rocket.cd > 0) rocket.cd--;
+  turnDebt += cmd.turn; cmd.turn = 0; if (turnDebt > 0.6) turnDebt = 0.6; else if (turnDebt < -0.6) turnDebt = -0.6;
+  const w = windAt(pos.x, pos.y, pos.z), ox = pos.x, oy = pos.y, oz = pos.z;
+  const rx = vel.x - w.x, ry = vel.y - w.y, rz = vel.z - w.z, vr = Math.sqrt(rx * rx + ry * ry + rz * rz) + 1e-6;
+  const tx = rx / vr, ty = ry / vr, tz = rz / vr; // flight direction through the air
+  const hl = Math.sqrt(vel.x * vel.x + vel.z * vel.z); if (hl > 50) { fx = vel.x / hl; fz = vel.z / hl; }
+  // lift axis: world up with its component along the flight direction removed (pull = toward it)
+  let ux = -ty * tx, uy = 1 - ty * ty, uz = -ty * tz, ul = Math.sqrt(ux * ux + uy * uy + uz * uz);
+  if (ul < 0.12) { ux = -ty * fx; uy = 0; uz = -ty * fz; ul = 1; } // straight up or down: pulling over rotates toward the way you face
+  ux /= ul; uy /= ul; uz /= ul;
+  const sx = ty * uz - tz * uy, sy = tz * ux - tx * uz, sz = tx * uy - ty * ux; // right = t x up
+  // lift budget
+  const vq = vr / P.vTrim, base = P.g * vq * vq;
+  const thin = sm01((pos.y - P.ceilFrom) / (P.ceilTo - P.ceilFrom)), cf = 1 - 0.7 * thin;
+  const pit = cmd.pitch > 1 ? 1 : cmd.pitch < -1 ? -1 : cmd.pitch;
+  const f = 1 + (pit > 0 ? (P.fMax - 1) * pit : P.fPush * pit);
+  let aUp = base * f * cf, aMax = P.nMax * P.g; const aCap = base * P.fMax * cf; if (aCap < aMax) aMax = aCap;
+  if (aUp > aMax) aUp = aMax;
+  let aT = turnDebt * vr / P.dt; const room = aMax * aMax - aUp * aUp, aTmax = room > 0 ? Math.sqrt(room) : 0;
+  if (aT > aTmax) aT = aTmax; else if (aT < -aTmax) aT = -aTmax;
+  turnDebt -= aT * P.dt / vr;
+  const L2 = aUp * aUp + aT * aT, v2 = vr * vr > 160000 ? vr * vr : 160000;
+  const drag = P.k0 * vr * vr + P.ci * L2 / v2;
+  let ax = ux * aUp + sx * aT - tx * drag, ay = -P.g + uy * aUp + sy * aT - ty * drag, az = uz * aUp + sz * aT - tz * drag;
+  if (rocket.t >= 0) { const u = rocket.t / P.rocketTicks, a = P.rocketPeak * 6.75 * u * u * (1 - u); ax += tx * a; ay += ty * a; az += tz * a; if (++rocket.t >= P.rocketTicks) rocket.t = -1; }
+  vel.x += ax * P.dt; vel.y += ay * P.dt; vel.z += az * P.dt;
+  pos.x += vel.x * P.dt; pos.y += vel.y * P.dt; pos.z += vel.z * P.dt;
+  ATT.tx = tx; ATT.ty = ty; ATT.tz = tz; ATT.ux = ux; ATT.uy = uy; ATT.uz = uz; ATT.sx = sx; ATT.sy = sy; ATT.sz = sz; ATT.load = Math.sqrt(L2) / P.g; ATT.rel = vr;
+  ATT.bank = aUp > 1 || aT > 1 || aT < -1 ? aT / (aUp > 200 ? aUp : 200) : 0; lastLift = aUp;
+  // hard backstops behind the soft walls and ceiling
+  if (pos.x > ROOM.hx + 1500) { pos.x = ROOM.hx + 1500; if (vel.x > 0) vel.x = 0; } else if (pos.x < -ROOM.hx - 1500) { pos.x = -ROOM.hx - 1500; if (vel.x < 0) vel.x = 0; }
+  if (pos.z > ROOM.hz + 1500) { pos.z = ROOM.hz + 1500; if (vel.z > 0) vel.z = 0; } else if (pos.z < -ROOM.hz - 1500) { pos.z = -ROOM.hz - 1500; if (vel.z < 0) vel.z = 0; }
+  if (pos.y > ROOM.ceil) { pos.y = ROOM.ceil; if (vel.y > 0) vel.y = 0; }
+  for (let i = 0; i < RINGS.length; i++) { // rings: cross the plane going the way it faces, inside the radius
+    if (ringHit[i]) continue; const g = RINGS[i];
+    const s0 = (ox - g[0]) * g[3] + (oz - g[2]) * g[4], s1 = (pos.x - g[0]) * g[3] + (pos.z - g[2]) * g[4];
+    if (s0 < 0 && s1 >= 0) {
+      const k = s0 / (s0 - s1), dx = ox + (pos.x - ox) * k - g[0], dy = oy + (pos.y - oy) * k - g[1], dz = oz + (pos.z - oz) * k - g[2];
+      if (Math.sqrt(dx * dx + dy * dy + dz * dz) <= g[5]) {
+        ringHit[i] = true; ringsHit++; const sp = Math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z) + 1e-6, b = 1 + P.ringBoost / sp; vel.x *= b; vel.y *= b; vel.z *= b;
+        if (typeof onRing === 'function') onRing(i);
+        if (ringsHit === RINGS.length) { finish(); return; }
+      }
+    }
+  }
+  if (pos.y < P.floor) { pos.y = P.floor; fail(); return; }
+}
+// ==PHYSICS END==
+// ---------- Presentation and input. Nothing below changes physics except through cmd. ----------
+const $ = id => document.getElementById(id);
+const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} } };
+let state = 'ready', runTicks = 0, endT = 0, best = +(store.get('pp_best') || 0), runs = +(store.get('pp_runs') || 0), toastT = 0;
+function finish() { state = 'done'; endT = performance.now(); const t = runTicks * P.dt; if (!best || t < best) { best = t; store.set('pp_best', String(t)); } runs++; store.set('pp_runs', String(runs)); }
+function fail() { state = 'fail'; endT = performance.now(); runs++; store.set('pp_runs', String(runs)); }
+function onRing(i) { ringMesh[i].material.color.setHex(0xb9b2c6); toast(ringsHit + 1 + ' / ' + RINGS.length); }
+function toast(t) { $('rings').textContent = t; toastT = performance.now(); }
+
+// scene
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+document.body.prepend(renderer.domElement);
+const cv = renderer.domElement; cv.tabIndex = -1;
+const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(62, 1, 60, 140000);
+scene.fog = new THREE.Fog(0xeadbd6, 22000, 95000);
+scene.add(new THREE.HemisphereLight(0xfff0e6, 0x9d8fb8, 0.62));
+const sun = new THREE.DirectionalLight(0xfff6ee, 0.55); sun.position.set(-0.4, 1, 0.5); scene.add(sun);
+let seed = 1234567;
+function rnd() { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; } // seeded: the world is the same every visit
+{ // sky: an opaque gradient dome (never stacked translucent layers)
+  const g = new THREE.SphereGeometry(110000, 24, 16), col = [], p = g.attributes.position, top = new THREE.Color(0x7f9be6), mid = new THREE.Color(0xf4d9cf), low = new THREE.Color(0xe6dbd6), c = new THREE.Color();
+  for (let i = 0; i < p.count; i++) { const h = p.getY(i) / 110000; if (h > 0) c.copy(mid).lerp(top, Math.pow(h, 0.6)); else c.copy(mid).lerp(low, Math.min(1, -h * 4)); col.push(c.r, c.g, c.b); }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide, fog: false })); scene.add(m); window.__sky = m;
+}
+{ // floor: pale paper with a few uneven fold lines
+  const fl = new THREE.Mesh(new THREE.PlaneGeometry(240000, 240000), new THREE.MeshLambertMaterial({ color: 0xb9aecb })); fl.rotation.x = -Math.PI / 2; scene.add(fl);
+  const pts = []; for (let i = 0; i < 70; i++) { const x = (rnd() - 0.5) * 70000, z = (rnd() - 0.5) * 70000, a = rnd() * 6.283, l = 2000 + rnd() * rnd() * 16000; pts.push(x, 3, z, x + Math.cos(a) * l, 3, z + Math.sin(a) * l); }
+  const gg = new THREE.BufferGeometry(); gg.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)); scene.add(new THREE.LineSegments(gg, new THREE.LineBasicMaterial({ color: 0x9d90b4 })));
+}
+{ // folded-paper peaks outside the room, in uneven clusters
+  const cols = [0xe0c9b4, 0xb8b4e0, 0xe6a8a8, 0x9fc0dc, 0xe8d49a];
+  for (let i = 0; i < 90; i++) {
+    const a = rnd() * 6.283, d = 21000 + rnd() * rnd() * 70000, h = 700 + rnd() * rnd() * 9000, r = h * (0.35 + rnd() * 0.5);
+    const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, 3 + (rnd() < 0.5 ? 1 : 0)), new THREE.MeshLambertMaterial({ color: cols[(rnd() * cols.length) | 0], flatShading: true }));
+    m.position.set(Math.cos(a) * d, h / 2, Math.sin(a) * d); m.rotation.y = rnd() * 6.283; scene.add(m);
+  }
+}
+{ // the room: a pale box outline, so you can see how big it is
+  const e = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(ROOM.hx * 2, ROOM.ceil, ROOM.hz * 2)), new THREE.LineBasicMaterial({ color: 0xbdb0d4 }));
+  e.position.y = ROOM.ceil / 2; scene.add(e);
+  const sh = (WIND.shear.y0 + WIND.shear.y1) / 2, q = new THREE.BufferGeometry(); q.setAttribute('position', new THREE.Float32BufferAttribute([-ROOM.hx, sh, -ROOM.hz, ROOM.hx, sh, -ROOM.hz, ROOM.hx, sh, ROOM.hz, -ROOM.hx, sh, ROOM.hz], 3));
+  scene.add(new THREE.LineLoop(q, new THREE.LineBasicMaterial({ color: 0x9fb8f0 }))); // the shear layer: above it the air slides sideways
+}
+const spin = []; // helices that turn slowly: updraft columns and the whirl
+function helix(cx, cz, R, y0, y1, turns, a0, colr) {
+  const pts = [], n = 140; for (let i = 0; i <= n; i++) { const t = i / n, a = a0 + t * turns * 6.283, rr = R * (0.95 - 0.55 * t * t); pts.push(Math.cos(a) * rr, y0 + (y1 - y0) * t, Math.sin(a) * rr); }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: colr })); l.position.set(cx, 0, cz); scene.add(l); spin.push([l, 0.15 + rnd() * 0.2]);
+}
+WIND.cols.forEach((c, i) => { for (let k = 0; k < 3; k++) helix(c.x, c.z, c.R * 0.85, 0, c.top + 600, 2.2 + rnd() * 2, rnd() * 6.283, 0xffd98a); });
+for (let k = 0; k < 4; k++) { const Q = WIND.swirl, y = 2500 + rnd() * rnd() * 9000, pts = [], r = Q.R * (0.35 + 0.3 * rnd()); for (let i = 0; i < 64; i++) { const a = i / 64 * 6.283; pts.push(Math.cos(a) * r, y, Math.sin(a) * r); } const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)); const l = new THREE.LineLoop(g, new THREE.LineBasicMaterial({ color: 0xa9d3ee })); l.position.set(Q.x, 0, Q.z); scene.add(l); spin.push([l, 0.5 + rnd() * 0.4]); }
+const ringMesh = RINGS.map(g => { const m = new THREE.Mesh(new THREE.TorusGeometry(g[5], 34, 8, 44), new THREE.MeshBasicMaterial({ color: 0xffc95e })); m.position.set(g[0], g[1], g[2]); m.rotation.y = Math.atan2(g[3], g[4]); scene.add(m); return m; });
+
+// the paper plane: a dart with a centre fold
+const planeG = new THREE.Group(); scene.add(planeG);
+{
+  const A = [0, -4, -160], B = [0, 8, 100], C = [0, -36, 96], L = [-125, 16, 96], R = [125, 16, 96];
+  const faces = [[A, L, B, 0xfbf7ee], [A, B, R, 0xfffdf8], [A, C, L, 0xd9d2e6], [A, R, C, 0xe6e0f0], [B, L, C, 0xc9c0dc], [B, C, R, 0xd6cfe6]];
+  const pos = [], col = [], c = new THREE.Color();
+  for (const f of faces) { c.setHex(f[3]); for (let k = 0; k < 3; k++) { pos.push(...f[k]); col.push(c.r, c.g, c.b); } }
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.computeVertexNormals();
+  const mesh = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, flatShading: true }));
+  planeG.add(mesh); planeG.add(new THREE.LineSegments(new THREE.EdgesGeometry(g, 1), new THREE.LineBasicMaterial({ color: 0x8c80a2 }))); planeG.scale.setScalar(1.25);
+}
+const shadow = new THREE.Mesh(new THREE.CircleGeometry(190, 20), new THREE.MeshBasicMaterial({ color: 0x6f6680, transparent: true, opacity: 0.35 })); shadow.rotation.x = -Math.PI / 2; scene.add(shadow);
+// wing-tip trails
+const TRAIL = 70, trails = [0, 1].map(() => { const g = new THREE.BufferGeometry(), a = new Float32Array(TRAIL * 3); g.setAttribute('position', new THREE.BufferAttribute(a, 3)); const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: 0xffffff })); l.frustumCulled = false; scene.add(l); a.geo=g; return a; });
+// air streaks: thin lines along the air's motion past you (they show the wind field and the speed)
+const NS = 650, sPos = new Float32Array(NS * 3), sGeo = new THREE.BufferGeometry(), sArr = new Float32Array(NS * 6), sCol = new Float32Array(NS * 6);
+for (let i = 0; i < NS; i++) { sCol.set([1, 1, 1, 0.82, 0.86, 0.96], i * 6); }
+sGeo.setAttribute('position', new THREE.BufferAttribute(sArr, 3)); sGeo.setAttribute('color', new THREE.BufferAttribute(sCol, 3));
+const streaks = new THREE.LineSegments(sGeo, new THREE.LineBasicMaterial({ vertexColors: true })); streaks.frustumCulled = false; scene.add(streaks);
+function seedStreak(i) { const a = rnd() * 6.283, r = Math.sqrt(rnd()) * 5500, d = (rnd() - 0.2) * 7500; const sp = Math.sqrt(vel.x * vel.x + vel.z * vel.z) + 1; sPos[i * 3] = pos.x + vel.x / sp * d + Math.cos(a) * r; sPos[i * 3 + 1] = pos.y + (rnd() - 0.5) * 5000; sPos[i * 3 + 2] = pos.z + vel.z / sp * d + Math.sin(a) * r; if (sPos[i * 3 + 1] < 60) sPos[i * 3 + 1] = 60 + rnd() * 400; }
+
+// state for drawing
+const prev = new V(), rp = new V(); prev.set(pos.x, pos.y, pos.z);
+const camP = new THREE.Vector3(), camL = new THREE.Vector3(), fwdS = new THREE.Vector3(0, 0, -1), vF = new THREE.Vector3(), vU = new THREE.Vector3(), vR = new THREE.Vector3(), vB = new THREE.Vector3(), mtx = new THREE.Matrix4();
+let bankS = 0, camInit = false, hvx = 0, hvz = -1;
+spawn(); prev.set(pos.x, pos.y, pos.z); for (let i = 0; i < NS; i++) seedStreak(i);
+
+// input: swipe left / right banks; finger above where you touched pulls up, below dives; two quick taps or the bar boost
+const SENS = 0.011, PDEAD = 16, PRANGE = 110;
+let pid = null, lastX = 0, anchorY = 0, downT = 0, downX = 0, downY = 0, tapT = -1e9, touchPitch = 0, keyPitch = 0, keyDir = 0, started = 0;
+function startRun() { if (state === 'ready') { state = 'run'; runTicks = 0; acc = 0; } }
+function resetRun() { spawn(); prev.set(pos.x, pos.y, pos.z); runTicks = 0; state = 'ready'; camInit = false; for (let i = 0; i < NS; i++) seedStreak(i); for (const a of trails) for (let i = 0; i < TRAIL; i++) a.set([pos.x, pos.y, pos.z], i * 3); }
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); if (pid !== null) return; const t = performance.now();
+  if ((state === 'done' || state === 'fail') && t - endT < 500) return;
+  if (state === 'done' || state === 'fail') { resetRun(); return; }
+  pid = e.pointerId; lastX = downX = e.clientX; anchorY = downY = e.clientY; downT = e.timeStamp; touchPitch = 0;
+  if (state === 'ready') { startRun(); started = 1; } else started = 0;
+});
+cv.addEventListener('pointermove', e => {
+  if (e.pointerId !== pid) return; e.preventDefault();
+  for (const c of (e.getCoalescedEvents ? e.getCoalescedEvents() : [e])) { const dx = c.clientX - lastX; lastX = c.clientX; if (state === 'run') cmd.turn += dx * SENS; }
+  const d = anchorY - e.clientY, a = d < 0 ? -d : d; touchPitch = a < PDEAD ? 0 : Math.max(-1, Math.min(1, (d < 0 ? -1 : 1) * (a - PDEAD) / PRANGE));
+});
+const up = e => {
+  if (e.pointerId !== pid) return; pid = null; touchPitch = 0;
+  const tap = e.type === 'pointerup' && e.timeStamp - downT < 250 && Math.abs(e.clientX - downX) < 35 && Math.abs(e.clientY - downY) < 35;
+  if (tap && !started && state === 'run') { if (e.timeStamp - tapT < 350) { tapT = -1e9; lightRocket(); } else tapT = e.timeStamp; }
+};
+cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+cv.addEventListener('touchstart', e => e.preventDefault(), { passive: false }); cv.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+function lightRocket() { if (state !== 'run') return; if (rocket.cd > 0 || rocket.t >= 0) return; cmd.boost = 1; }
+{ const el = $('rktbtn'), bar = $('rkt'); let lt = 0;
+  el.addEventListener('pointerdown', e => { e.preventDefault(); e.stopPropagation(); bar.classList.add('lit'); clearTimeout(lt); if (state === 'ready') startRun(); lightRocket(); });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(ev, e => { e.stopPropagation(); clearTimeout(lt); lt = setTimeout(() => bar.classList.remove('lit'), 150); });
+  el.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+}
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'arrowleft' || k === 'a') keyDir = -1; else if (k === 'arrowright' || k === 'd') keyDir = 1;
+  else if (k === 'arrowup' || k === 'w') keyPitch = 1; else if (k === 'arrowdown' || k === 's') keyPitch = -1;
+  else if (k === ' ' || k === 'b') { if (state === 'ready') startRun(); lightRocket(); e.preventDefault(); }
+  else if (k === 'r') resetRun();
+  else if (state === 'ready') startRun();
+  if ((state === 'done' || state === 'fail') && performance.now() - endT > 500 && ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'a', 'd', 'w', 's'].includes(k)) resetRun();
+});
+addEventListener('keyup', e => { const k = e.key.toLowerCase(); if (['arrowleft', 'a', 'arrowright', 'd'].includes(k)) keyDir = 0; if (['arrowup', 'w', 'arrowdown', 's'].includes(k)) keyPitch = 0; });
+function tickInput() { cmd.pitch = touchPitch || keyPitch; if (keyDir) cmd.turn += keyDir * 0.022; }
+
+function resize() { const w = innerWidth, h = innerHeight; renderer.setSize(w, h, false); cv.style.width = w + 'px'; cv.style.height = h + 'px'; cam.aspect = w / h; cam.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+let last = performance.now(), acc = 0, tShow = '';
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (state === 'run') { acc += dt; while (acc >= P.dt && state === 'run') { prev.set(pos.x, pos.y, pos.z); tickInput(); step(); runTicks++; acc -= P.dt; } } else acc = 0;
+  const al = state === 'run' ? acc / P.dt : 1; rp.set(prev.x + (pos.x - prev.x) * al, prev.y + (pos.y - prev.y) * al, prev.z + (pos.z - prev.z) * al);
+  const sp = Math.sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z) + 1e-6;
+  // plane attitude: nose along the flight path through the air, roll from how the lift is split
+  vF.set(ATT.tx, ATT.ty, ATT.tz); if (state === 'ready') vF.set(vel.x, vel.y, vel.z).normalize();
+  const bankT = Math.max(-1.25, Math.min(1.25, Math.atan(ATT.bank))); bankS += (bankT - bankS) * (1 - Math.exp(-dt * 9));
+  const cb = Math.cos(bankS), sb = Math.sin(bankS); vU.set(ATT.ux * cb + ATT.sx * sb, ATT.uy * cb + ATT.sy * sb, ATT.uz * cb + ATT.sz * sb); if (state === 'ready') vU.set(0, 1, 0);
+  vR.crossVectors(vF, vU).normalize(); vU.crossVectors(vR, vF).normalize(); vB.copy(vF).negate();
+  mtx.makeBasis(vR, vU, vB); planeG.quaternion.setFromRotationMatrix(mtx); planeG.position.set(rp.x, rp.y, rp.z);
+  shadow.position.set(rp.x, 4, rp.z); shadow.scale.setScalar(1 + rp.y / 9000); shadow.material.opacity = Math.max(0.1, 0.38 - rp.y / 40000);
+  // chase camera: trails the horizontal heading, rises when you dive, sinks under you when you climb, never looks straight down
+  const hl = Math.sqrt(vel.x * vel.x + vel.z * vel.z); if (hl > 80) { const k = 1 - Math.exp(-dt * 3.2); hvx += (vel.x / hl - hvx) * k; hvz += (vel.z / hl - hvz) * k; const n = Math.sqrt(hvx * hvx + hvz * hvz) || 1; hvx /= n; hvz /= n; }
+  const fy = vel.y / sp, bx = -hvx * 1250, bz = -hvz * 1250, by = 420 - fy * 520 + 60;
+  const tp = new THREE.Vector3(rp.x + bx, Math.max(60, rp.y + by), rp.z + bz); if (!camInit) { camP.copy(tp); camInit = true; } else camP.lerp(tp, 1 - Math.exp(-dt * 6));
+  camL.set(rp.x + hvx * 420, rp.y + fy * 520, rp.z + hvz * 420); cam.position.copy(camP); cam.lookAt(camL);
+  cam.fov += ((60 + 22 * Math.max(0, Math.min(1, (sp - 1500) / 4200))) - cam.fov) * (1 - Math.exp(-dt * 4)); cam.updateProjectionMatrix();
+  // trails
+  { const wing = 125 * 1.25; for (let s = 0; s < 2; s++) { const a = trails[s], sg = s ? 1 : -1; a.copyWithin(3, 0, (TRAIL - 1) * 3); a[0] = rp.x + vR.x * wing * sg; a[1] = rp.y + vU.y * 27 + vR.y * wing * sg; a[2] = rp.z + vR.z * wing * sg; } for (const a of trails) a.geo.attributes.position.needsUpdate = true; }
+  // streaks
+  { const wd = windAt(rp.x, rp.y, rp.z), k = 0.05; for (let i = 0; i < NS; i++) { const x = sPos[i * 3], y = sPos[i * 3 + 1], z = sPos[i * 3 + 2], w = windAt(x, y, z); const rx = vel.x - w.x, ry = vel.y - w.y, rz = vel.z - w.z;
+      sPos[i * 3] += w.x * dt; sPos[i * 3 + 1] += w.y * dt; sPos[i * 3 + 2] += w.z * dt;
+      sArr[i * 6] = x; sArr[i * 6 + 1] = y; sArr[i * 6 + 2] = z; sArr[i * 6 + 3] = x - rx * k; sArr[i * 6 + 4] = y - ry * k; sArr[i * 6 + 5] = z - rz * k;
+      const dx = x - rp.x, dy = y - rp.y, dz = z - rp.z; if (dx * dx + dy * dy + dz * dz > 7500 * 7500 || y < 40) seedStreak(i); }
+    sGeo.attributes.position.needsUpdate = true; }
+  const tt = performance.now() * 0.001; for (const s of spin) s[0].rotation.y = tt * s[1];
+  // HUD
+  $('spd').textContent = Math.round(sp); $('alt').textContent = Math.round(rp.y);
+  if (performance.now() - toastT > 900) $('rings').textContent = ringsHit + ' / ' + RINGS.length;
+  const ts = (runTicks * P.dt).toFixed(2); if (ts !== tShow) { tShow = ts; $('timer').textContent = ts + (best ? '  best ' + best.toFixed(2) : ''); }
+  const rb = $('rkt').firstChild; if (rocket.t >= 0) { rb.style.transform = 'scaleX(' + (1 - rocket.t / P.rocketTicks) + ')'; rb.style.background = '#ff9d4d'; } else if (rocket.cd > 0) { rb.style.transform = 'scaleX(' + (1 - rocket.cd / P.rocketCD) + ')'; rb.style.background = '#5aa0d8'; } else { rb.style.transform = 'scaleX(1)'; rb.style.background = '#7be495'; }
+  const m = state === 'ready' ? 'Tap to fly' : state === 'fail' ? 'Out of altitude. Tap to retry' : state === 'done' ? 'Room clear in ' + (runTicks * P.dt).toFixed(2) + ' s<br>Tap to fly again' : '';
+  if ($('msg').dataset.m !== m) { $('msg').dataset.m = m; $('msg').innerHTML = m; }
+  $('hint').textContent = runs < 3 && state !== 'fail' ? 'Swipe left / right to bank. Finger above where you touched pulls up, below dives. Updrafts lift you: ride the golden spirals.' : '';
+  renderer.render(scene, cam);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
